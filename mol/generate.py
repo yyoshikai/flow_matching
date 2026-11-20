@@ -8,7 +8,7 @@ from rdkit import Chem
 from .train import get_mol_path, get_model, get_ts
 from src.data.datasets.unimol import UniMolLigandDataset
 from src.utils.logger import get_logger
-from src.chem import atoms_coords_to_mol
+from src.chem import array_to_conf, atoms_coords_to_mol
 
 if __name__ == '__main__':
     # arguments
@@ -37,7 +37,6 @@ if __name__ == '__main__':
     # mdata (encoder), path
     dataset = UniMolLigandDataset('train', 'rdkit')
     mdata, path = get_mol_path(targs, args, 'valid')
-    atom_path, coord_path, charge_path = path.paths
     ts = get_ts(targs)
 
     # model
@@ -60,27 +59,50 @@ if __name__ == '__main__':
             bprocess.append(deepcopy(datas))
 
         processes += list(zip(*bprocess)) # [B, T, P, D]
-    atom, coord, charge = zip(*itr.chain(*processes)) # [P, B*T, D]
-    atoms = torch.stack(atom).reshape(B, len(ts), n_atom).numpy()
-    coords = torch.stack(coord).reshape(B, len(ts), n_atom, 3).numpy()
-    charges = torch.stack(charge).reshape(B, len(ts), n_atom).numpy()
+    atoms, coords, charges, bonds = zip(*itr.chain(*processes)) # [P, B*T, D]
+    atoms = torch.stack(atoms).reshape(B, len(ts), n_atom).numpy()
+    coords = torch.stack(coords).reshape(B, len(ts), n_atom, 3).numpy()
+    charges = torch.stack(charges).reshape(B, len(ts), n_atom).numpy()
+    bonds = torch.stack(bonds).reshape(B, len(ts), n_atom, n_atom).numpy()
     np.save(f"{gen_dir}/atom.npy", atoms)
     np.save(f"{gen_dir}/coord.npy", coords)
     np.save(f"{gen_dir}/charge.npy", charges)
+    if getattr(targs, 'generate_bond', False):
+        np.save(f"{gen_dir}/bonds.npy", bonds)
 
     logger.info("Parsing...")
-    for b in range(B):
-        atom = atoms[b,-1]
-        coord = coords[b,-1]
-        charge = charges[b,-1]
-        mask = atom != mdata.atom2idx['PAD']
+    for idx in range(B):
+        atom = atoms[idx,-1]
+        coord = coords[idx,-1]
+        charge = charges[idx,-1]
+        bond = bonds[idx,-1]
+        mask = np.where(atom != mdata.atom2idx['PAD'])[0]
         atom = [mdata.atoms[a] for a in atom[mask]]
         coord = coord[mask]
-        try:
-            mol = atoms_coords_to_mol(atom, coord, 'rdkit')
-        except Exception as e:
-            continue
-        with open(f"{gen_dir}/mols/{b}.sdf", 'w') as f:
-            f.write(Chem.MolToMolBlock(mol))
+        bond = bond[mask][:,mask]
+        if getattr(targs, 'generate_bond', False):
+
+            mol = Chem.RWMol()
+            for a in atom:
+                try:
+                    mol.AddAtom(Chem.Atom(a))
+                except Exception as e:
+                    print(f"{a=}")
+                    raise e
+            for i, j in itr.combinations(range(len(atom)), 2):
+                b = mdata.bonds[bond[i,j]]
+                if b not in ['PAD', 'None']:
+                    mol.AddBond(i, j, b)
+            mol.AddConformer(array_to_conf(coord))
+        else:
+            try:
+                    mol = atoms_coords_to_mol(atom, coord, 'rdkit')
+            except Exception as e:
+                continue
+        with open(f"{gen_dir}/mols/{idx}.sdf", 'w') as f:
+            try:
+                f.write(Chem.MolToMolBlock(mol))
+            except Exception:
+                f.write(Chem.MolToMolBlock(mol, kekulize=False))
 
     

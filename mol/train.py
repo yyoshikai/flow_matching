@@ -40,7 +40,6 @@ def get_random_rotation_matrix(rng: np.random.Generator) -> Tensor:
     axes = []
     while(len(axes) < 2):
         new_axis = rng.random(3)*2-1.0
-        
         new_norm = np.sqrt(np.sum(new_axis**2))
         if (new_norm < 0.1 or 1 <= new_norm): continue
         new_axis = new_axis / new_norm
@@ -80,6 +79,7 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
     def __init__(self, mol_data: Dataset[Chem.Mol], n_atom: int, init_coord_std: float, 
         init_atom: Literal['mask', 'pad', 'random'], 
         init_bond: Literal['mask', 'pad', 'random'], 
+        bond_none: Literal['mask', 'none', 'pad'],
         padding: Literal['pad_random_ot', 'pad_ot_same', 'pad_ignore', 'ignore'],
     ):
         """
@@ -103,9 +103,8 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         self.n_atom = n_atom
         self.init_coord_std = init_coord_std
         self.padding = padding
-        ## rng
         self.rng = np.random.default_rng(0)
-        ## atom-idx map
+        ## atom tokens
         self.atoms = ['PAD']+ATOMS
         if init_atom == 'MASK':
             self.atoms.append('MASK')
@@ -113,14 +112,19 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         self.init_atom_idx = None if init_atom == 'random' \
             else self.atom2idx[{'mask': 'MASK', 'pad': 'PAD'}[init_atom]]
         self.n_atom_idx = len(self.atoms)
-        self.n_charge_idx = MAX_ABS_CHARGE*2+1
-        self.bonds = ['PAD', 'None']+BONDS
-        if init_bond == 'mask':
+        ## bond tokens
+        self.bonds = ['PAD']
+        if bond_none == 'none':
+            self.bonds.append('None')
+        self.bonds += BONDS
+        if init_bond == 'mask' or bond_none == 'mask':
             self.bonds.append('MASK')
         self.bond2idx = {bond: i for i, bond in enumerate(self.bonds)}
         self.init_bond_idx = None if init_bond == 'random' \
             else self.bond2idx[{'mask': 'MASK', 'pad': 'PAD'}[init_bond]]
+        self.bond_none_idx = self.bond2idx[{'mask': 'MASK', 'none': 'None', 'pad': 'PAD'}[bond_none]]
         self.n_bond_idx = len(self.bond2idx)
+        self.n_charge_idx = MAX_ABS_CHARGE*2+1
 
     def _random_coord(self, n: int, centerize: bool) -> Tensor:
         x = torch.randn((n, 3), dtype=torch.float)*self.init_coord_std
@@ -151,7 +155,7 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         if (min_charge:=torch.min(charge1).item()) < -MAX_ABS_CHARGE:
             self.logger.warning(f"[{idx}] {min_charge=}")
         charge1.clamp_(-MAX_ABS_CHARGE, MAX_ABS_CHARGE).add_(MAX_ABS_CHARGE)
-        bond1 = torch.full((n_mol_atom, n_mol_atom), fill_value=self.bond2idx['None'], dtype=torch.long)
+        bond1 = torch.full((n_mol_atom, n_mol_atom), fill_value=self.bond_none_idx, dtype=torch.long)
         for idx0, idx1 in itr.combinations(range(n_mol_atom), 2):
             b = mol.GetBondBetweenAtoms(idx0, idx1)
             if b is not None:
@@ -304,7 +308,6 @@ class DenoiseDiscPath(Path[Tensor, Tensor, Tensor]):
         r = torch.rand_like(data, dtype=torch.float)
         is_data1 = r < k
         data[is_data1] = data1[is_data1]
-        # target
         return data, data1
     def update(self, datas, bpred, t0, t1):
         k0 = self.k(t0)
@@ -330,7 +333,7 @@ class DenoiseDiscPath(Path[Tensor, Tensor, Tensor]):
         loss = F.cross_entropy(bpred, btarget)
         return Loss([loss], ['loss'], [1.0])
 
-class SymPath(Path[Tensor, tuple[float, Tensor], Tensor]):
+class SymPath(Path[Tensor, Tensor, Tensor]):
     def __init__(self, raw_path: DenoiseDiscPath):
         self.raw_path = raw_path
     def sample(self, data0, data1, t):
@@ -347,10 +350,14 @@ class SymPath(Path[Tensor, tuple[float, Tensor], Tensor]):
     def update(self, datas, bpred, t0, t1):
         N, _ = datas[0].shape
         uind0, uind1 = torch.triu_indices(N, N, device=datas[0].device)
-        udatas = self.raw_path.update(
-            [data[uind0, uind1] for data in datas],
-            (bpred+bpred.T)/2, t0, t1
-        )
+        try:
+            udatas = self.raw_path.update(
+                [data[uind0, uind1] for data in datas],
+                ((bpred+bpred.transpose(-2, -3))/2)[:, uind0, uind1], t0, t1
+            )
+        except Exception as e:
+            print(f"{datas[0].shape=}, {bpred.shape=}, {N=}")
+            raise e
         for b in range(len(datas)):
             datas[b][uind0, uind1] = datas[b][uind1, uind0] = udatas[b]
         return datas
@@ -733,7 +740,7 @@ def get_ts(args: Namespace) -> list[float]:
 
 def get_mol_path(args: Namespace, gargs: Namespace|None, split: str):
     dataset = UniMolLigandDataset(split, 'rdkit')
-    mdata = MolDataset(dataset, args.n_atom, args.init_coord_std, args.init_atom, args.init_bond, padding=args.padding)
+    mdata = MolDataset(dataset, args.n_atom, args.init_coord_std, args.init_atom, args.init_bond, getattr(args, 'bond_none', 'none'), padding=args.padding)
 
     coord_kappa = partial(cubic_kappa, linear=1, a=0, b=0)
     if args.coord_path == 'denoise':
@@ -793,6 +800,7 @@ def main():
     parser.add_argument("--atom-tgt-b", type=float, default=0.0)
     parser.add_argument("--init-atom", choices=['mask', 'pad', 'random'], default='random')
     parser.add_argument("--init-bond", choices=['mask', 'pad', 'random'], default='random')
+    parser.add_argument("--bond-none", choices=['mask', 'none', 'pad'], default='none')
     parser.add_argument("--coord-path", choices=['denoise', 'vector'], default='denoise')
     parser.add_argument("--coord-weight-by-kappa", action='store_true') # recommended only when coord_path == 'denoise'
     ## model
