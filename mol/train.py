@@ -438,10 +438,6 @@ class TuplePath(Path):
         loss = Loss.cat(losses, self.names, self.weights)
         return loss
 
-class MolPath(TuplePath):
-    def __init__(self, atom_path: Path, coord_path: Path, charge_path: Path, coord_weight: float):
-        super().__init__([atom_path, coord_path, charge_path], ["atom", "coord", "charge"], [1, coord_weight, 1])
-
 def cubic_kappa(t: float, linear: float, a: float, b: float):
     """
     常に k'(t) >= 0 となる条件: 
