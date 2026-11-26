@@ -59,29 +59,30 @@ if __name__ == '__main__':
             bprocess.append(deepcopy(datas))
 
         processes += list(zip(*bprocess)) # [B, T, P, D]
-    atoms, coords, charges, bonds = zip(*itr.chain(*processes)) # [P, B*T, D]
+    if getattr(targs, 'generate_bond', False):
+        atoms, coords, charges, bonds = zip(*itr.chain(*processes)) # [P, B*T, D]
+        bonds = torch.stack(bonds).reshape(B, len(ts), n_atom, n_atom).numpy()
+        np.save(f"{gen_dir}/bonds.npy", bonds)
+    else:
+        atoms, coords, charges = zip(*itr.chain(*processes))
     atoms = torch.stack(atoms).reshape(B, len(ts), n_atom).numpy()
     coords = torch.stack(coords).reshape(B, len(ts), n_atom, 3).numpy()
     charges = torch.stack(charges).reshape(B, len(ts), n_atom).numpy()
-    bonds = torch.stack(bonds).reshape(B, len(ts), n_atom, n_atom).numpy()
     np.save(f"{gen_dir}/atom.npy", atoms)
     np.save(f"{gen_dir}/coord.npy", coords)
     np.save(f"{gen_dir}/charge.npy", charges)
-    if getattr(targs, 'generate_bond', False):
-        np.save(f"{gen_dir}/bonds.npy", bonds)
 
     logger.info("Parsing...")
     for idx in range(B):
         atom = atoms[idx,-1]
         coord = coords[idx,-1]
         charge = charges[idx,-1]
-        bond = bonds[idx,-1]
         mask = np.where(atom != mdata.atom2idx['PAD'])[0]
         atom = [mdata.atoms[a] for a in atom[mask]]
         coord = coord[mask]
-        bond = bond[mask][:,mask]
         if getattr(targs, 'generate_bond', False):
-
+            bond = bonds[idx,-1]
+            bond = bond[mask][:,mask]
             mol = Chem.RWMol()
             for a in atom:
                 try:

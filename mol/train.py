@@ -96,7 +96,6 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
             'pad_ot_same': OT in molecule -> same random coord to data0 and data1
             'pad_ignore': OT in molecule -> same random coord to data0 and data1, ignore at loss
             'ignore': No padding atom, ignore padded area at both model and loss.
-
         """
         ## constructor parameters
         self.mol_data = mol_data
@@ -661,11 +660,16 @@ class MolFMModel(FMModel[Mol, MolTgt]):
             self.heads.append(bond_head)
     def forward(self, datas, ts):
         device = self.device()
-        atoms, coords, charges, bonds = zip(*datas)
+        datas = list(zip(*datas))
+        if self.bond:
+            atoms, coords, charges, bonds = datas
+            bonds = torch.stack(bonds).to(device)
+        else:
+            atoms, coords, charges = datas[:3]
+            bonds = None
         atoms = torch.stack(atoms).to(device)
         coords = torch.stack(coords).to(device) # [B, N, 3]
         charges = torch.stack(charges).to(device)
-        bonds = torch.stack(bonds).to(device) if self.bond else None
         ts = torch.tensor(ts, dtype=torch.float).to(device) # [B,] dtype is necessary
         x_node_inv, x_node_equiv, x_pair = self.backbone(atoms, coords, charges, bonds, ts)
         return tuple(head(x_node_inv, x_node_equiv, x_pair, coords) for head in self.heads)
