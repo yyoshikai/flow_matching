@@ -366,7 +366,7 @@ class SymPath(Path[Tensor, Tensor, Tensor]):
         bpred = ((bpred+bpred.transpose(-2, -3))*0.5)[:, uind0, uind1, :]
         return self.raw_path.criterion(targets, bpred)
 
-class DenoiseCoordPath(Path[Tensor, tuple[float, Tensor], Tensor]):
+class DenoiseContPath(Path[Tensor, tuple[float, Tensor], Tensor]):
     def __init__(self, kappa: Callable[[float], float], weight_by_kappa: bool):
         self.kappa = kappa
         self.weight_by_kappa = weight_by_kappa
@@ -383,15 +383,15 @@ class DenoiseCoordPath(Path[Tensor, tuple[float, Tensor], Tensor]):
     def criterion(self, targets: list[Tensor], bpred: Tensor):
         ts, targets = zip(*targets)
         btarget = torch.stack(targets).to(bpred.device)
-        B, N, _ = btarget.shape
         if self.weight_by_kappa:
+            B, *tgt_shape = btarget.shape
             ks = torch.tensor([self.kappa(t) for t in ts]).to(bpred.device)
-            loss = torch.mean(F.mse_loss(bpred, btarget, reduction='none') * 1/(1-ks.reshape(B, 1, 1))**2)
+            loss = torch.mean(F.mse_loss(bpred, btarget, reduction='none') * 1/(1-ks.reshape(B, *[1 for t in tgt_shape]))**2)
         else:
             loss = F.mse_loss(bpred, btarget, reduction='mean')
         return Loss([loss], ['loss'], [1.0])
 
-class VectorCoordPath(Path[Tensor, Tensor, Tensor]):
+class VectorContPath(Path[Tensor, Tensor, Tensor]):
     def __init__(self, kappa: Callable[[float], float], dt: float):
         self.kappa = kappa
         self.dt = dt
@@ -611,18 +611,16 @@ class AtomPairEmbedding(nn.Module):
         return pair_emb
 
 class AttnMolBackbone(MolBackbone):
-    def __init__(self, n_atom_idx: int, n_charge_idx: int, n_bond_idx, d_model: int, n_layer: int, n_head: int, abs_coord_emb: bool, input_bond: bool):
+    def __init__(self, n_atom_idx: int, n_charge_idx: int, n_bond_idx, d_model: int, n_layer: int, n_head: int, abs_coord_emb: bool):
         super().__init__()
         self.n_head = n_head
-        self.input_bond = input_bond
         # embedding        
         self.atom_emb = nn.Embedding(n_atom_idx, d_model)
         self.pair_emb = AtomPairEmbedding(n_head, n_atom_idx, n_charge_idx)
         self.charge_emb = nn.Embedding(n_charge_idx, d_model)
         self.t_emb = nn.Linear(1, d_model)
         self.abs_coord_emb = AbsCoordEmbedding(d_model) if abs_coord_emb else lambda x: 0
-        if self.input_bond:
-            self.bond_emb = nn.Embedding(n_bond_idx, n_head)
+        self.bond_emb = nn.Embedding(n_bond_idx, n_head)
         # layers
         self.layers = nn.ModuleList(GraphAttnLayer(d_model, n_head) 
                 for _ in range(n_layer))
@@ -633,9 +631,7 @@ class AttnMolBackbone(MolBackbone):
                 + self.charge_emb(charges) \
                 + self.abs_coord_emb(coords) \
                 + self.t_emb(ts.unsqueeze(-1)).unsqueeze(-2) # [B, Na, D]
-        x_pair = x_pair_0 = self.pair_emb(atoms, charges, coords) # [B, Na(Q), Na(K), Dh]
-        if self.input_bond:
-            x_pair = x_pair+self.bond_emb(bonds)
+        x_pair = x_pair_0 = self.pair_emb(atoms, charges, coords)+self.bond_emb(bonds) # [B, Na(Q), Na(K), Dh]
 
         # Main
         B, N, _ = x_node.shape
@@ -651,25 +647,18 @@ class AttnMolBackbone(MolBackbone):
 ## FMModel Bond の有無でクラスを分けてもよいかもしれない
 MolTgt = tuple[Tensor, tuple[float, Tensor], Tensor, Tensor]
 class MolFMModel(FMModel[Mol, MolTgt]):
-    def __init__(self, backbone: MolBackbone, atom_head: GraphHead, coord_head: GraphHead, charge_head: GraphHead, bond_head: GraphHead|None):
+    def __init__(self, backbone: MolBackbone, atom_head: GraphHead, coord_head: GraphHead, charge_head: GraphHead, bond_head: GraphHead):
         super().__init__()
         self.backbone = backbone
-        self.bond = bond_head is not None
-        self.heads = nn.ModuleList([atom_head, coord_head, charge_head])
-        if self.bond:
-            self.heads.append(bond_head)
+        self.heads = nn.ModuleList([atom_head, coord_head, charge_head, bond_head])
     def forward(self, datas, ts):
         device = self.device()
         datas = list(zip(*datas))
-        if self.bond:
-            atoms, coords, charges, bonds = datas
-            bonds = torch.stack(bonds).to(device)
-        else:
-            atoms, coords, charges = datas[:3]
-            bonds = None
+        atoms, coords, charges, bonds = datas
         atoms = torch.stack(atoms).to(device)
         coords = torch.stack(coords).to(device) # [B, N, 3]
         charges = torch.stack(charges).to(device)
+        bonds = torch.stack(bonds).to(device)
         ts = torch.tensor(ts, dtype=torch.float).to(device) # [B,] dtype is necessary
         x_node_inv, x_node_equiv, x_pair = self.backbone(atoms, coords, charges, bonds, ts)
         return tuple(head(x_node_inv, x_node_equiv, x_pair, coords) for head in self.heads)
@@ -744,10 +733,10 @@ def get_mol_path(args: Namespace, gargs: Namespace|None, split: str):
 
     coord_kappa = partial(cubic_kappa, linear=1, a=0, b=0)
     if args.coord_path == 'denoise':
-        coord_path = DenoiseCoordPath(coord_kappa, args.coord_weight_by_kappa)
+        coord_path = DenoiseContPath(coord_kappa, args.coord_weight_by_kappa)
     elif args.coord_path == 'vector':
         assert args.t_scheduler == 'linear'
-        coord_path = VectorCoordPath(coord_kappa, 1/args.t_n)
+        coord_path = VectorContPath(coord_kappa, 1/args.t_n)
     else:
         raise ValueError
 
@@ -766,7 +755,7 @@ def get_model(args: Namespace, mdata: MolDataset) -> MolFMModel:
         backbone = EGNNMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, d_model=512, n_layer=6, norm_coors=args.norm_coors)
         coord_head = RawCoordHead(centerize=True)
     elif args.backbone == "attn":
-        backbone = AttnMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, mdata.n_bond_idx, d_model=512, n_layer=8, n_head=64, abs_coord_emb=args.abs_coord in ['emb', 'emb_head'], input_bond=args.generate_bond)
+        backbone = AttnMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, mdata.n_bond_idx, d_model=512, n_layer=8, n_head=64, abs_coord_emb=args.abs_coord in ['emb', 'emb_head'])
         if args.abs_coord == 'emb_head':
             coord_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 3))
         else:
@@ -777,8 +766,7 @@ def get_model(args: Namespace, mdata: MolDataset) -> MolFMModel:
         coord_head = TInvCoordHead(coord_head)
     atom_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_atom_idx))
     charge_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_charge_idx))
-    bond_head = CombInvHead(nn.Linear(64, 512), nn.GELU(), nn.Linear(512, mdata.n_bond_idx)) \
-        if args.generate_bond else None
+    bond_head = CombInvHead(nn.Linear(64, 512), nn.GELU(), nn.Linear(512, mdata.n_bond_idx))
     return MolFMModel(backbone, atom_head, coord_head, charge_head, bond_head)
 
 def main():
@@ -814,8 +802,7 @@ def main():
     parser.add_argument("--max-step", type=int, default=100000)
     parser.add_argument("--item-lr", type=float, default=3e-4/512) # original: batch_size=512, max_lr=3e-4
     parser.add_argument("--coord-loss", type=float, default=1.0)
-    parser.add_argument("--bond-loss", type=float, default=0.0)
-    parser.add_argument("--generate-bond", action='store_true')
+    parser.add_argument("--bond-loss", type=float, default=1.0)
     ## debug
     parser.add_argument("--raise-unknown-error", action='store_true')
     args = parser.parse_args()
@@ -865,44 +852,7 @@ def main():
     train_fm(model, optimizer, data_iter, path, streamer, stop_criterion)
 
 def update_old_args(args: dict):
-    # 261020 padding, coord_weight_by_kappa
-    args.setdefault('padding', 'pad_random_ot')
-    args.setdefault('coord_weight_by_kappa', False)
-    # 261023 all
-    args.setdefault('coord_loss', 0.3)
-    if 'atom_tgt_a' not in args:
-        disc_scheduler = args.pop('disc_scheduler', 'sq')
-        if disc_scheduler == 'linear':
-            args['atom_tgt_a'] = args['atom_tgt_b'] = 0.0
-        elif disc_scheduler == 'sq':
-            args['atom_tgt_a'] = args['atom_tgt_b'] = -1.0
-        else:
-            raise ValueError
-        # args['atom_noise_a'] = args['atom_noise_b'] = 0.0 261031
-    if 'abs_coord' not in args and 'abs_coord_head' in args: 
-        # abs_coord_head もない昔のバージョンは不明
-        args['abs_coord'] = {
-            (True, True): 'emb_head',
-            (False, True): 'emb',
-            (False, False): 'none'
-        }[args.pop('abs_coord_head'), args.pop('abs_coord_emb')]
-
-    if 'padding' not in args:
-        args['padding'] = 'pad_random_ot'
-    # 261031 remove noise_kappa, add backward sampling
-    if 'atom_noise_a' in args:
-        if args['atom_noise_a'] != 0 or args['atom_noise_b'] != 0:
-            raise ValueError("atom_noise is not zero.")
-        del args['atom_noise_a'], args['atom_noise_b']
-    # 261111 mask_init -> init_atom, init_bond, add bond
-    if 'init_atom' not in args:
-        args['init_atom'] = {
-            False: 'random',
-            True: 'mask'
-        }[args['mask_init']]
-        args['init_bond'] = 'random'
-    args.setdefault('bond_loss', 0.0)
-    args.setdefault('generate_bond', False)
+    pass
 
 if __name__ == '__main__':
     mp.set_start_method('fork')

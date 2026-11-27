@@ -59,47 +59,38 @@ if __name__ == '__main__':
             bprocess.append(deepcopy(datas))
 
         processes += list(zip(*bprocess)) # [B, T, P, D]
-    if getattr(targs, 'generate_bond', False):
-        atoms, coords, charges, bonds = zip(*itr.chain(*processes)) # [P, B*T, D]
-        bonds = torch.stack(bonds).reshape(B, len(ts), n_atom, n_atom).numpy()
-        np.save(f"{gen_dir}/bonds.npy", bonds)
-    else:
-        atoms, coords, charges = zip(*itr.chain(*processes))
-    atoms = torch.stack(atoms).reshape(B, len(ts), n_atom).numpy()
-    coords = torch.stack(coords).reshape(B, len(ts), n_atom, 3).numpy()
-    charges = torch.stack(charges).reshape(B, len(ts), n_atom).numpy()
+    atoms, coords, charges, bonds = zip(*itr.chain(*processes)) # [P, B*T, D]
+    bonds = torch.stack(bonds).reshape(args.n_gen, len(ts), n_atom, n_atom).numpy()
+    atoms = torch.stack(atoms).reshape(args.n_gen, len(ts), n_atom).numpy()
+    coords = torch.stack(coords).reshape(args.n_gen, len(ts), n_atom, 3).numpy()
+    charges = torch.stack(charges).reshape(args.n_gen, len(ts), n_atom).numpy()
     np.save(f"{gen_dir}/atom.npy", atoms)
     np.save(f"{gen_dir}/coord.npy", coords)
     np.save(f"{gen_dir}/charge.npy", charges)
+    np.save(f"{gen_dir}/bonds.npy", bonds)
 
     logger.info("Parsing...")
-    for idx in range(B):
+    for idx in range(args.n_gen):
         atom = atoms[idx,-1]
         coord = coords[idx,-1]
         charge = charges[idx,-1]
+        bond = bonds[idx,-1]
         mask = np.where(atom != mdata.atom2idx['PAD'])[0]
         atom = [mdata.atoms[a] for a in atom[mask]]
         coord = coord[mask]
-        if getattr(targs, 'generate_bond', False):
-            bond = bonds[idx,-1]
-            bond = bond[mask][:,mask]
-            mol = Chem.RWMol()
-            for a in atom:
-                try:
-                    mol.AddAtom(Chem.Atom(a))
-                except Exception as e:
-                    print(f"{a=}")
-                    raise e
-            for i, j in itr.combinations(range(len(atom)), 2):
-                b = mdata.bonds[bond[i,j]]
-                if b not in ['PAD', 'None']:
-                    mol.AddBond(i, j, b)
-            mol.AddConformer(array_to_conf(coord))
-        else:
+        bond = bond[mask][:,mask]
+        mol = Chem.RWMol()
+        for a in atom:
             try:
-                    mol = atoms_coords_to_mol(atom, coord, 'rdkit')
+                mol.AddAtom(Chem.Atom(a))
             except Exception as e:
-                continue
+                print(f"{a=}")
+                raise e
+        for i, j in itr.combinations(range(len(atom)), 2):
+            b = mdata.bonds[bond[i,j]]
+            if b not in ['PAD', 'None']:
+                mol.AddBond(i, j, b)
+        mol.AddConformer(array_to_conf(coord))
         with open(f"{gen_dir}/mols/{idx}.sdf", 'w') as f:
             try:
                 f.write(Chem.MolToMolBlock(mol))
