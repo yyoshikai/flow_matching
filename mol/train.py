@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import Dataset, DataLoader
 from torch.optim.lr_scheduler import LambdaLR
+from torch.distributions import Dirichlet
 from rdkit import Chem
 from rdkit.Chem.rdchem import BondType
 from scipy.spatial.transform import Rotation as R
@@ -76,11 +77,14 @@ def extend_tensor(x: Tensor, fill_value: int|float, n: int, dim: int=0):
 
 class MolDataset(Dataset[tuple[Mol, Mol]]):
     logger = getLogger(f"{__module__}.{__qualname__}")
-    def __init__(self, mol_data: Dataset[Chem.Mol], n_atom: int, init_coord_std: float, 
+    def __init__(self, mol_data: Dataset[Chem.Mol], n_atom: int,
         init_atom: Literal['mask', 'pad', 'random'], 
         init_bond: Literal['mask', 'pad', 'random'], 
         bond_none: Literal['mask', 'none', 'pad'],
         padding: Literal['pad_random_ot', 'pad_ot_same', 'pad_ignore', 'ignore'],
+        continuous: bool,
+        init_coord_std: float, 
+        init_charge_std: float,
     ):
         """
         Parameters
@@ -101,7 +105,9 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         self.mol_data = mol_data
         self.n_atom = n_atom
         self.init_coord_std = init_coord_std
+        self.init_charge_std = init_charge_std # continuous only
         self.padding = padding
+        self.continuous = continuous
         self.rng = np.random.default_rng(0)
         ## atom tokens
         self.atoms = ['PAD']+ATOMS
@@ -149,24 +155,32 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         coord1 = centerize(coord1)
         coord1 = torch.matmul(coord1, get_random_rotation_matrix(self.rng))
         charge1 = torch.tensor([mol.GetAtomWithIdx(i).GetFormalCharge() for i in range(n_mol_atom)], dtype=torch.long)
-        if (max_charge:=torch.max(charge1).item()) > MAX_ABS_CHARGE:
-            self.logger.warning(f"[{idx}] {max_charge=}")
-        if (min_charge:=torch.min(charge1).item()) < -MAX_ABS_CHARGE:
-            self.logger.warning(f"[{idx}] {min_charge=}")
-        charge1.clamp_(-MAX_ABS_CHARGE, MAX_ABS_CHARGE).add_(MAX_ABS_CHARGE)
         bond1 = torch.full((n_mol_atom, n_mol_atom), fill_value=self.bond_none_idx, dtype=torch.long)
         for idx0, idx1 in itr.combinations(range(n_mol_atom), 2):
             b = mol.GetBondBetweenAtoms(idx0, idx1)
             if b is not None:
                 bond1[idx0, idx1] = bond1[idx1, idx0] = self.bond2idx[b.GetBondType()]
-        
         # OT: be careful not to disturb distribution at t=0 (especially about centerization)
-        atom0, coord0, charge0, bond0 = self.sample0(len(atom1) if self.padding == 'ignore' else None)
+        atom0, coord0, charge0, bond0 = self.sample0(n_mol_atom if self.padding == 'ignore' else None)
         if self.padding != 'ignore':
             atom1 = extend_tensor(atom1, self.atom2idx['PAD'], self.n_atom)
             charge1 = extend_tensor(charge1, MAX_ABS_CHARGE, self.n_atom)
             bond1 = extend_tensor(bond1, self.bond2idx['PAD'], self.n_atom, 0)
             bond1 = extend_tensor(bond1, self.bond2idx['PAD'], self.n_atom, 1)
+        if self.continuous:
+            atom1 = F.one_hot(atom1, num_classes=self.n_atom_idx).to(torch.float)
+            bond1 = F.one_hot(bond1, num_classes=self.n_bond_idx)
+            charge1 = charge1.to(torch.float)
+        else:
+            if (max_charge:=torch.max(charge1).item()) > MAX_ABS_CHARGE:
+                self.logger.warning(f"[{idx}] {max_charge=}")
+            if (min_charge:=torch.min(charge1).item()) < -MAX_ABS_CHARGE:
+                self.logger.warning(f"[{idx}] {min_charge=}")
+            charge1.clamp_(-MAX_ABS_CHARGE, MAX_ABS_CHARGE).add_(MAX_ABS_CHARGE)
+
+
+        
+
         if self.padding == 'pad_random_ot':
             coord1 = torch.cat([coord1, self._random_coord(n_pad_atom, True)])
             coord0 = _permute_rotate_ot(coord0, coord1)
@@ -203,13 +217,19 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         else:
             assert n_atom is None
             n_atom = self.n_atom
-        # atom
-        atom0 = torch.multinomial(self.atom_init_prob(), num_samples=n_atom, replacement=True)
+        # sample
         coord0 = self._random_coord(n_atom, True)
-        charge0 = torch.multinomial(self.charge_init_prob(), num_samples=n_atom, replacement=True)
-        bond0 = torch.zeros((n_atom, n_atom), dtype=torch.long)
         uind0, uind1 = torch.triu_indices(n_atom, n_atom)
-        bond0[uind0, uind1] = bond0[uind1, uind0] = torch.multinomial(self.bond_init_prob(), num_samples=len(uind0), replacement=True)
+        if self.continuous:
+            atom0 = Dirichlet(torch.ones(self.n_atom_idx)).sample((n_atom,))
+            charge0 = torch.randn((n_atom,), dtype=torch.float)*self.init_charge_std
+            bond0 = torch.zeros((n_atom, n_atom, self.n_bond_idx), dtype=torch.float)
+            bond0[uind0, uind1] = bond0[uind1, uind0] = Dirichlet(torch.ones(self.n_bond_idx)).sample((n_atom, n_atom))
+        else:
+            atom0 = torch.multinomial(self.atom_init_prob(), num_samples=n_atom, replacement=True)
+            charge0 = torch.multinomial(self.charge_init_prob(), num_samples=n_atom, replacement=True)
+            bond0 = torch.zeros((n_atom, n_atom), dtype=torch.long)
+            bond0[uind0, uind1] = bond0[uind1, uind0] = torch.multinomial(self.bond_init_prob(), num_samples=len(uind0), replacement=True)
         return atom0, coord0, charge0, bond0
 
     def atom_init_prob(self) -> Tensor:
@@ -688,22 +708,27 @@ class SaveBatchStreamer(Streamer[Mol, MolTgt]):
             (atom, coord, charge, bond), t, (atom_tgt, (_t, coord_tgt), charge_tgt, bond_tgt) = data
             N, = atom.shape
             os.makedirs(f"{dir}/{idx}", exist_ok=True)
-
-            pd.DataFrame({
-                'atom': [self.mdata.atoms[a] for a in atom.tolist()], 
-                'atom_tgt': [self.mdata.atoms[a] for a in atom_tgt.tolist()], # Discreteであることを前提としている。。
-                'charge': [self.mdata.idx2charge(c) for c in charge.tolist()],
-                'charge_tgt': [self.mdata.idx2charge(c) for c in charge_tgt.tolist()], 
-                **{f'coord_{i}': coord[:,i] for i in range(3)}, 
-                **{f'coord_tgt_{i}': coord_tgt[:,i] for i in range(3)}
-            }).to_string(f"{dir}/{idx}/nodes.txt", index=False)
-            bond_tgt_m = torch.zeros_like(bond)
-            uind0, uind1 = torch.triu_indices(N, N, device=bond.device)
-            bond_tgt_m[uind0, uind1] = bond_tgt_m[uind1, uind0] = bond_tgt
-            pd.DataFrame({
-                **{(i, 'data'): bond[i] for i in range(N)},
-                **{(i, 'tgt'): bond_tgt_m[i] for i in range(N)},
-            }).T.sort_index().to_string(f"{dir}/{idx}/bond.txt")
+            if self.mdata.continuous:
+                _, atom_tgt = atom_tgt
+                _, charge_tgt = charge_tgt
+                _, bond_tgt = bond_tgt
+                # TODO: add save when continuous
+            else:
+                pd.DataFrame({
+                    'atom': [self.mdata.atoms[a] for a in atom.tolist()], 
+                    'atom_tgt': [self.mdata.atoms[a] for a in atom_tgt.tolist()], # Discreteであることを前提としている。。
+                    'charge': [self.mdata.idx2charge(c) for c in charge.tolist()],
+                    'charge_tgt': [self.mdata.idx2charge(c) for c in charge_tgt.tolist()], 
+                    **{f'coord_{i}': coord[:,i] for i in range(3)}, 
+                    **{f'coord_tgt_{i}': coord_tgt[:,i] for i in range(3)}
+                }).to_string(f"{dir}/{idx}/nodes.txt", index=False)
+                bond_tgt_m = torch.zeros_like(bond)
+                uind0, uind1 = torch.triu_indices(N, N, device=bond.device)
+                bond_tgt_m[uind0, uind1] = bond_tgt_m[uind1, uind0] = bond_tgt
+                pd.DataFrame({
+                    **{(i, 'data'): bond[i] for i in range(N)},
+                    **{(i, 'tgt'): bond_tgt_m[i] for i in range(N)},
+                }).T.sort_index().to_string(f"{dir}/{idx}/bond.txt")
         pd.DataFrame({'idx': idxs, 't': ts}).to_csv(f"{dir}/t.tsv", sep='\t', index=False)
 
 # Training
@@ -729,7 +754,7 @@ def get_ts(args: Namespace) -> list[float]:
 
 def get_mol_path(args: Namespace, gargs: Namespace|None, split: str):
     dataset = UniMolLigandDataset(split, 'rdkit')
-    mdata = MolDataset(dataset, args.n_atom, args.init_coord_std, args.init_atom, args.init_bond, getattr(args, 'bond_none', 'none'), padding=args.padding)
+    mdata = MolDataset(dataset, args.n_atom, args.init_atom, args.init_bond, getattr(args, 'bond_none', 'none'), args.padding, args.continuous, args.init_coord_std, getattr(args, 'init_charge_std', 3.0))
 
     coord_kappa = partial(cubic_kappa, linear=1, a=0, b=0)
     if args.coord_path == 'denoise':
@@ -744,9 +769,15 @@ def get_mol_path(args: Namespace, gargs: Namespace|None, split: str):
     alpha = None
     if gargs is not None:
         alpha = lambda t0, t1: (1-tgt_k(t1))/(1-tgt_k(t0)) * gargs.alpha_ratio
-    atom_path = DenoiseDiscPath(mdata.atom_init_prob(), tgt_k, alpha)
-    charge_path = DenoiseDiscPath(mdata.charge_init_prob(), tgt_k, alpha)
-    bond_path = SymPath(DenoiseDiscPath(mdata.bond_init_prob(), tgt_k, alpha))
+    if args.continuous:
+        atom_path = DenoiseContPath(tgt_k, args.coord_weight_by_kappa)
+        charge_path = DenoiseContPath(tgt_k, args.coord_weight_by_kappa)
+        bond_path = DenoiseContPath(tgt_k, args.coord_weight_by_kappa)
+    else:
+        atom_path = DenoiseDiscPath(mdata.atom_init_prob(), tgt_k, alpha)
+        charge_path = DenoiseDiscPath(mdata.charge_init_prob(), tgt_k, alpha)
+        bond_path = SymPath(DenoiseDiscPath(mdata.bond_init_prob(), tgt_k, alpha))
+
     return mdata, TuplePath([atom_path, coord_path, charge_path, bond_path],
             ["atom", "coord", "charge", "bond"], [1, args.coord_loss, 1, args.bond_loss])
 
@@ -777,6 +808,7 @@ def main():
     ## data
     parser.add_argument("--n-atom", type=int, default=80)
     parser.add_argument("--init-coord-std", type=float, default=3.0)
+    parser.add_argument("--init-charge-std", type=float, default=3.0)
     parser.add_argument("--padding", choices=['pad_random_ot', 'pad_ot_same', 'pad_same_ot', 'ignore'], default='pad_same_ot')
     ### get_ts, get_mol_path
     parser.add_argument("--t-n", type=int, default=100)
@@ -791,6 +823,7 @@ def main():
     parser.add_argument("--bond-none", choices=['mask', 'none', 'pad'], default='none')
     parser.add_argument("--coord-path", choices=['denoise', 'vector'], default='denoise')
     parser.add_argument("--coord-weight-by-kappa", action='store_true') # recommended only when coord_path == 'denoise'
+    parser.add_argument("--continuous", action='store_true')
     ## model
     parser.add_argument("--backbone", choices=['egnn', 'attn'], default='attn')
     ### egnn
