@@ -169,7 +169,7 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
             bond1 = extend_tensor(bond1, self.bond2idx['PAD'], self.n_atom, 1)
         if self.continuous:
             atom1 = F.one_hot(atom1, num_classes=self.n_atom_idx).to(torch.float)
-            bond1 = F.one_hot(bond1, num_classes=self.n_bond_idx)
+            bond1 = F.one_hot(bond1, num_classes=self.n_bond_idx).to(torch.float)
             charge1 = charge1.to(torch.float)
         else:
             if (max_charge:=torch.max(charge1).item()) > MAX_ABS_CHARGE:
@@ -224,7 +224,7 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
             atom0 = Dirichlet(torch.ones(self.n_atom_idx)).sample((n_atom,))
             charge0 = torch.randn((n_atom,), dtype=torch.float)*self.init_charge_std
             bond0 = torch.zeros((n_atom, n_atom, self.n_bond_idx), dtype=torch.float)
-            bond0[uind0, uind1] = bond0[uind1, uind0] = Dirichlet(torch.ones(self.n_bond_idx)).sample((n_atom, n_atom))
+            bond0[uind0, uind1] = bond0[uind1, uind0] = Dirichlet(torch.ones(self.n_bond_idx)).sample(((n_atom*(n_atom+1))//2,))
         else:
             atom0 = torch.multinomial(self.atom_init_prob(), num_samples=n_atom, replacement=True)
             charge0 = torch.multinomial(self.charge_init_prob(), num_samples=n_atom, replacement=True)
@@ -369,14 +369,10 @@ class SymPath(Path[Tensor, Tensor, Tensor]):
     def update(self, datas, bpred, t0, t1):
         N, _ = datas[0].shape
         uind0, uind1 = torch.triu_indices(N, N, device=datas[0].device)
-        try:
-            udatas = self.raw_path.update(
-                [data[uind0, uind1] for data in datas],
-                ((bpred+bpred.transpose(-2, -3))/2)[:, uind0, uind1], t0, t1
-            )
-        except Exception as e:
-            print(f"{datas[0].shape=}, {bpred.shape=}, {N=}")
-            raise e
+        udatas = self.raw_path.update(
+            [data[uind0, uind1] for data in datas],
+            ((bpred+bpred.transpose(-2, -3))/2)[:, uind0, uind1], t0, t1
+        )
         for b in range(len(datas)):
             datas[b][uind0, uind1] = datas[b][uind1, uind0] = udatas[b]
         return datas
@@ -403,6 +399,7 @@ class DenoiseContPath(Path[Tensor, tuple[float, Tensor], Tensor]):
     def criterion(self, targets: list[Tensor], bpred: Tensor):
         ts, targets = zip(*targets)
         btarget = torch.stack(targets).to(bpred.device)
+        assert btarget.dtype == torch.float and bpred.dtype == torch.float, f"{btarget.dtype=} {bpred.dtype=}"
         if self.weight_by_kappa:
             B, *tgt_shape = btarget.shape
             ks = torch.tensor([self.kappa(t) for t in ts]).to(bpred.device)
@@ -450,7 +447,6 @@ class TuplePath(Path):
         """
         targets: [n_data, n_path]
         bpred: [n_path]
-        
         """
         targets = list(zip(*targets)) # [n_path, n_data]
         losses = [path.criterion(ts, bp) for path, ts, bp in zip(self.paths, targets, bpred)]
@@ -582,16 +578,33 @@ class EGNNMolBackbone(MolBackbone):
 
 ## Attention
 class AtomPairEmbedding(nn.Module):
-    def __init__(self, d_pair: int, n_atom_idx: int, n_charge_idx: int):
+    def __init__(self, d_pair: int, n_atom_idx: int, n_charge_idx: int, continuous: bool):
         super().__init__()
         emb_size = 128
 
         self.n_atom_idx = n_atom_idx
-        self.atom_weight_emb = nn.Embedding(n_atom_idx**2, emb_size)
-        self.atom_bias_emb = nn.Embedding(n_atom_idx**2, emb_size)
         self.n_charge_idx = n_charge_idx
-        self.charge_weight_emb = nn.Embedding(n_charge_idx**2, emb_size)
-        self.charge_bias_emb = nn.Embedding(n_charge_idx**2, emb_size)
+        self.continuous = continuous
+        if continuous:
+            self.atom_weight_emb = nn.Linear(n_atom_idx**2, emb_size)
+            self.atom_bias_emb = nn.Linear(n_atom_idx**2, emb_size)
+            self.charge_weight_emb0 = nn.Linear(1, emb_size)
+            self.charge_weight_emb1 = nn.Linear(1, emb_size)
+            self.charge_bias_emb0 = nn.Linear(1, emb_size)
+            self.charge_bias_emb1 = nn.Linear(1, emb_size)
+            # Initialization in 3dVAE
+            nn.init.normal_(self.charge_weight_emb0.weight, 0.0, 0.5)
+            nn.init.normal_(self.charge_bias_emb0.weight, 0.0, 0.5)
+            nn.init.normal_(self.charge_weight_emb1.weight, 0.0, 0.5)
+            nn.init.normal_(self.charge_bias_emb1.weight, 0.0, 0.5)
+        else:
+            self.atom_weight_emb = nn.Embedding(n_atom_idx**2, emb_size)
+            self.atom_bias_emb = nn.Embedding(n_atom_idx**2, emb_size)
+            self.charge_weight_emb = nn.Embedding(n_charge_idx**2, emb_size)
+            self.charge_bias_emb = nn.Embedding(n_charge_idx**2, emb_size)
+            # Initialization in 3dVAE
+            nn.init.normal_(self.charge_weight_emb.weight, 0.0, 1.0)
+            nn.init.normal_(self.charge_bias_emb.weight, 0.0, 1.0)
         self.means = nn.Parameter(torch.zeros((emb_size,), dtype=torch.float))
         self.stds = nn.Parameter(torch.ones((emb_size,), dtype=torch.float))
         self.linear = nn.Linear(emb_size, d_pair)
@@ -606,8 +619,6 @@ class AtomPairEmbedding(nn.Module):
         # Initialization in 3dVAE
         nn.init.normal_(self.atom_weight_emb.weight, 0.0, 1.0)
         nn.init.normal_(self.atom_bias_emb.weight, 0.0, 1.0)
-        nn.init.normal_(self.charge_weight_emb.weight, 0.0, 1.0)
-        nn.init.normal_(self.charge_bias_emb.weight, 0.0, 1.0)
         
     def forward(self, atoms: Tensor, charges: Tensor, coord: Tensor) -> Tensor:
         """
@@ -617,12 +628,26 @@ class AtomPairEmbedding(nn.Module):
         coord: (float)[B, Na, 3]
         """
 
-        B, Na = atoms.shape
         
-        atom_pair_type = (atoms.reshape(B, Na, 1)*self.n_atom_idx+atoms.reshape(B, 1, Na))
-        charge_pair_type = (charges.reshape(B, Na, 1)*self.n_charge_idx+charges.reshape(B, 1, Na))
-        dist_weight = self.atom_weight_emb(atom_pair_type)+self.charge_weight_emb(charge_pair_type) # [B, Na, Na, Dpair]
-        dist_bias = self.atom_bias_emb(atom_pair_type)+self.charge_bias_emb(charge_pair_type) # [B, Na, Na, Dpair]
+        if self.continuous:
+            B, Na, n_atom_idx = atoms.shape
+            atom_pair_type = (atoms.reshape(B, Na, 1, n_atom_idx, 1) \
+                    * atoms.reshape(B, 1, Na, 1, n_atom_idx)) \
+                    .reshape(B, Na, Na, n_atom_idx**2)
+            dist_weight = self.atom_weight_emb(atom_pair_type) \
+                    + self.charge_weight_emb0(charges.unsqueeze(-1)).reshape(B, Na, 1, -1) \
+                    + self.charge_weight_emb1(charges.unsqueeze(-1)).reshape(B, 1, Na, -1)
+            dist_bias = self.atom_bias_emb(atom_pair_type) \
+                    + self.charge_bias_emb0(charges.unsqueeze(-1)).reshape(B, Na, 1, -1) \
+                    + self.charge_bias_emb1(charges.unsqueeze(-1)).reshape(B, 1, Na, -1)
+        else:
+            B, Na = atoms.shape
+            atom_pair_type = (atoms.reshape(B, Na, 1)*self.n_atom_idx+atoms.reshape(B, 1, Na))
+            charge_pair_type = (charges.reshape(B, Na, 1)*self.n_charge_idx+charges.reshape(B, 1, Na))
+            dist_weight = self.atom_weight_emb(atom_pair_type) \
+                    + self.charge_weight_emb(charge_pair_type) # [B, Na, Na, Dpair]
+            dist_bias = self.atom_bias_emb(atom_pair_type) \
+                    + self.charge_bias_emb(charge_pair_type) # [B, Na, Na, Dpair]
         dist = get_dist(coord) # [B, Na, Na]
         pair_g = dist.unsqueeze(-1) * dist_weight + dist_bias
         stds = self.stds.abs() + 1e-5
@@ -631,16 +656,24 @@ class AtomPairEmbedding(nn.Module):
         return pair_emb
 
 class AttnMolBackbone(MolBackbone):
-    def __init__(self, n_atom_idx: int, n_charge_idx: int, n_bond_idx, d_model: int, n_layer: int, n_head: int, abs_coord_emb: bool):
+    def __init__(self, n_atom_idx: int, n_charge_idx: int, n_bond_idx, d_model: int, n_layer: int, n_head: int, abs_coord_emb: bool, continuous: bool):
         super().__init__()
         self.n_head = n_head
-        # embedding        
-        self.atom_emb = nn.Embedding(n_atom_idx, d_model)
-        self.pair_emb = AtomPairEmbedding(n_head, n_atom_idx, n_charge_idx)
-        self.charge_emb = nn.Embedding(n_charge_idx, d_model)
+        self.continuous = continuous
+        # embedding
+        if continuous:
+            self.atom_emb = nn.Linear(n_atom_idx, d_model)
+            self.charge_emb = nn.Linear(1, d_model)
+        else:
+            self.atom_emb = nn.Embedding(n_atom_idx, d_model)
+            self.charge_emb = nn.Embedding(n_charge_idx, d_model)
+        self.pair_emb = AtomPairEmbedding(n_head, n_atom_idx, n_charge_idx, continuous)
         self.t_emb = nn.Linear(1, d_model)
         self.abs_coord_emb = AbsCoordEmbedding(d_model) if abs_coord_emb else lambda x: 0
-        self.bond_emb = nn.Embedding(n_bond_idx, n_head)
+        if self.continuous:
+            self.bond_emb = nn.Linear(n_bond_idx, n_head)
+        else:
+            self.bond_emb = nn.Embedding(n_bond_idx, n_head)
         # layers
         self.layers = nn.ModuleList(GraphAttnLayer(d_model, n_head) 
                 for _ in range(n_layer))
@@ -648,11 +681,14 @@ class AttnMolBackbone(MolBackbone):
     def forward(self, atoms, coords, charges, bonds, ts):
         # Embedding
         x_node = self.atom_emb(atoms) \
-                + self.charge_emb(charges) \
                 + self.abs_coord_emb(coords) \
                 + self.t_emb(ts.unsqueeze(-1)).unsqueeze(-2) # [B, Na, D]
-        x_pair = x_pair_0 = self.pair_emb(atoms, charges, coords)+self.bond_emb(bonds) # [B, Na(Q), Na(K), Dh]
-
+        if self.continuous:
+            x_node += self.charge_emb(charges.unsqueeze(-1))
+        else:
+            x_node += self.charge_emb(charges)
+        x_pair_0 = self.pair_emb(atoms, charges, coords) + self.bond_emb(bonds) # [B, Na(Q), Na(K), Dh]
+        x_pair = x_pair_0
         # Main
         B, N, _ = x_node.shape
         x_node_shaped = x_node.permute(1, 0, 2)
@@ -706,7 +742,7 @@ class SaveBatchStreamer(Streamer[Mol, MolTgt]):
         os.makedirs(dir, exist_ok=True)
         for idx, data in zip(idxs, batch):
             (atom, coord, charge, bond), t, (atom_tgt, (_t, coord_tgt), charge_tgt, bond_tgt) = data
-            N, = atom.shape
+            N, *_ = atom.shape
             os.makedirs(f"{dir}/{idx}", exist_ok=True)
             if self.mdata.continuous:
                 _, atom_tgt = atom_tgt
@@ -786,7 +822,7 @@ def get_model(args: Namespace, mdata: MolDataset) -> MolFMModel:
         backbone = EGNNMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, d_model=512, n_layer=6, norm_coors=args.norm_coors)
         coord_head = RawCoordHead(centerize=True)
     elif args.backbone == "attn":
-        backbone = AttnMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, mdata.n_bond_idx, d_model=512, n_layer=8, n_head=64, abs_coord_emb=args.abs_coord in ['emb', 'emb_head'])
+        backbone = AttnMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, mdata.n_bond_idx, d_model=512, n_layer=8, n_head=64, abs_coord_emb=args.abs_coord in ['emb', 'emb_head'], continuous=args.continuous)
         if args.abs_coord == 'emb_head':
             coord_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 3))
         else:
@@ -796,7 +832,10 @@ def get_model(args: Namespace, mdata: MolDataset) -> MolFMModel:
     if args.coord_path == 'vector' and not isinstance(coord_head, NodeInvHead):
         coord_head = TInvCoordHead(coord_head)
     atom_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_atom_idx))
-    charge_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_charge_idx))
+    if args.continuous:
+        charge_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 1), nn.Flatten(-2, -1))
+    else:
+        charge_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_charge_idx))
     bond_head = CombInvHead(nn.Linear(64, 512), nn.GELU(), nn.Linear(512, mdata.n_bond_idx))
     return MolFMModel(backbone, atom_head, coord_head, charge_head, bond_head)
 
@@ -877,7 +916,7 @@ def main():
         LogStepStreamer(logger, AmpContainer(1, 10000)), 
         SaveModelStreamer(result_dir+"/models/{step}.pth", RepeatContainer(0, 10000)),
         SaveLossStreamer(result_dir+"/loss.csv"),
-        SaveGradStreamer(result_dir+"/grads/{step}/{k}.pth", CatContainer([1], AmpContainer(100, 10000))),
+#         SaveGradStreamer(result_dir+"/grads/{step}/{k}.pth", CatContainer([1], AmpContainer(100, 10000))),
         SaveBatchStreamer(result_dir+"/sample_data/{step}",range(10), 3, mdata)
     ])
     # streamer = LogCallStreamer(logger, streamer)
