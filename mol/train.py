@@ -164,7 +164,7 @@ class MolDataset(Dataset[tuple[Mol, Mol]]):
         atom0, coord0, charge0, bond0 = self.sample0(n_mol_atom if self.padding == 'ignore' else None)
         if self.padding != 'ignore':
             atom1 = extend_tensor(atom1, self.atom2idx['PAD'], self.n_atom)
-            charge1 = extend_tensor(charge1, MAX_ABS_CHARGE, self.n_atom)
+            charge1 = extend_tensor(charge1, 0.0, self.n_atom)
             bond1 = extend_tensor(bond1, self.bond2idx['PAD'], self.n_atom, 0)
             bond1 = extend_tensor(bond1, self.bond2idx['PAD'], self.n_atom, 1)
         if self.continuous:
@@ -790,7 +790,7 @@ def get_ts(args: Namespace) -> list[float]:
 
 def get_mol_path(args: Namespace, gargs: Namespace|None, split: str):
     dataset = UniMolLigandDataset(split, 'rdkit')
-    mdata = MolDataset(dataset, args.n_atom, args.init_atom, args.init_bond, getattr(args, 'bond_none', 'none'), args.padding, args.continuous, args.init_coord_std, getattr(args, 'init_charge_std', 3.0))
+    mdata = MolDataset(dataset, args.n_atom, args.init_atom, args.init_bond, getattr(args, 'bond_none', 'none'), args.padding, getattr(args, 'continuous', False), args.init_coord_std, getattr(args, 'init_charge_std', 3.0))
 
     coord_kappa = partial(cubic_kappa, linear=1, a=0, b=0)
     if args.coord_path == 'denoise':
@@ -805,7 +805,7 @@ def get_mol_path(args: Namespace, gargs: Namespace|None, split: str):
     alpha = None
     if gargs is not None:
         alpha = lambda t0, t1: (1-tgt_k(t1))/(1-tgt_k(t0)) * gargs.alpha_ratio
-    if args.continuous:
+    if getattr(args, 'continuous', False):
         atom_path = DenoiseContPath(tgt_k, args.coord_weight_by_kappa)
         charge_path = DenoiseContPath(tgt_k, args.coord_weight_by_kappa)
         bond_path = DenoiseContPath(tgt_k, args.coord_weight_by_kappa)
@@ -822,7 +822,7 @@ def get_model(args: Namespace, mdata: MolDataset) -> MolFMModel:
         backbone = EGNNMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, d_model=512, n_layer=6, norm_coors=args.norm_coors)
         coord_head = RawCoordHead(centerize=True)
     elif args.backbone == "attn":
-        backbone = AttnMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, mdata.n_bond_idx, d_model=512, n_layer=8, n_head=64, abs_coord_emb=args.abs_coord in ['emb', 'emb_head'], continuous=args.continuous)
+        backbone = AttnMolBackbone(mdata.n_atom_idx, mdata.n_charge_idx, mdata.n_bond_idx, d_model=512, n_layer=8, n_head=64, abs_coord_emb=args.abs_coord in ['emb', 'emb_head'], continuous=mdata.continuous)
         if args.abs_coord == 'emb_head':
             coord_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 3))
         else:
@@ -832,7 +832,7 @@ def get_model(args: Namespace, mdata: MolDataset) -> MolFMModel:
     if args.coord_path == 'vector' and not isinstance(coord_head, NodeInvHead):
         coord_head = TInvCoordHead(coord_head)
     atom_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_atom_idx))
-    if args.continuous:
+    if mdata.continuous:
         charge_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 1), nn.Flatten(-2, -1))
     else:
         charge_head = NodeInvHead(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, mdata.n_charge_idx))
